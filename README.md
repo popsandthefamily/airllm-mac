@@ -47,7 +47,7 @@ On macOS, AirLLM always uses its MLX Llama implementation, whatever the model. T
 | Works | Doesn't work |
 |---|---|
 | Llama-architecture models with standard settings (Llama 2, TinyLlama, Vicuna, DeepSeek Coder, many Llama 2 fine-tunes) | Other architectures (Qwen, Gemma, Phi, GPT-2, Mixtral…) |
-| `safetensors` or `.bin` full-precision weights | Pre-quantized weights (GPTQ, AWQ, bitsandbytes, MLX 4-bit) |
+| `safetensors` full-precision weights | Legacy PyTorch `.bin` weights, custom Transformers code, and pre-quantized weights (GPTQ, AWQ, bitsandbytes, MLX 4-bit) |
 | | Models with `rope_theta` ≠ 10000 (**Llama 3/3.1, CodeLlama**). They load but produce garbage, because AirLLM's MLX path ignores this setting |
 | | Tied input/output embeddings, `rope_scaling` |
 

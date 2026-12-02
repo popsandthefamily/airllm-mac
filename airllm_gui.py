@@ -95,6 +95,8 @@ def save_settings(s):
 # ------------------------------------------------------- model compatibility
 def check_compat(cfg):
     """(status, reason) for AirLLM's Mac (MLX) engine. status: yes | maybe | no."""
+    if "auto_map" in cfg:
+        return "no", "Custom Transformers code is not supported."
     arch = (cfg.get("architectures") or [""])[0]
     if arch not in ("LlamaForCausalLM", "MistralForCausalLM"):
         return "no", f"{arch or 'This'} architecture isn't supported by AirLLM on Mac (Llama only)."
@@ -124,8 +126,7 @@ def select_files(siblings):
     root = [s for s in siblings if "/" not in s.rfilename]
     st = [s for s in root if s.rfilename.endswith(".safetensors")
           and not s.rfilename.startswith("consolidated")]
-    bins = [s for s in root if re.fullmatch(r"pytorch_model.*\.bin", s.rfilename)]
-    weights = st or bins
+    weights = st
     aux = [s for s in root if s.rfilename.endswith((".json", ".model", ".txt", ".tiktoken"))
            and not (st and s.rfilename == "pytorch_model.bin.index.json")]
     return weights, aux
@@ -149,6 +150,7 @@ def render_markdown(md_text, repo):
         return f"https://huggingface.co/{repo}/{kind}/main/{v.lstrip('./')}"
 
     return nh3.clean(raw, attribute_filter=attr_filter, url_schemes={"http", "https"},
+                     tags=nh3.ALLOWED_TAGS - {"img"},
                      link_rel="noopener noreferrer")
 
 
@@ -178,12 +180,37 @@ def model_complete(snap):
     return (snap / "model.safetensors").exists() or (snap / "pytorch_model.bin").exists()
 
 
+def validate_model_for_loading(path):
+    path = Path(path)
+    for name in ("config.json", "tokenizer_config.json"):
+        config_path = path / name
+        if name == "tokenizer_config.json" and not config_path.exists():
+            continue
+        config = json.loads(config_path.read_text())
+        if not isinstance(config, dict) or "auto_map" in config:
+            raise ValueError(f"{name} must not declare custom Transformers code.")
+
+    index_path = path / "model.safetensors.index.json"
+    if index_path.exists():
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("The Safetensors index has no weights.")
+        for name in set(weight_map.values()):
+            if (not isinstance(name, str) or Path(name).name != name
+                    or not name.endswith(".safetensors") or not (path / name).is_file()):
+                raise ValueError("The Safetensors index must reference existing Safetensors files in the model directory.")
+    elif not (path / "model.safetensors").is_file():
+        raise ValueError("Only Safetensors model weights are supported.")
+    if any(path.glob("pytorch_model*.bin*")):
+        raise ValueError("Remove legacy PyTorch checkpoint files before loading this model.")
+
+
 def read_arch(snap):
     try:
         cfg = json.loads((Path(snap) / "config.json").read_text())
         return check_compat(cfg)
     except Exception:
-        return "maybe", "Couldn't read config.json."
+        return "no", "Couldn't read config.json."
 
 
 def installed_models(local_paths):
@@ -278,6 +305,7 @@ class Engine:
             self.state = "loading"
             self.emit({"type": "engine", "state": "loading", "model": model_id})
             try:
+                validate_model_for_loading(path)
                 airllm = self._import()
                 self.model, self.model_id = None, None
                 gc.collect()
@@ -363,7 +391,7 @@ class Downloader:
             info = api_hf.model_info(repo, files_metadata=True, token=token)
             weights, aux = select_files(info.siblings or [])
             if not weights:
-                raise RuntimeError("No .safetensors or .bin weights found in this repo.")
+                raise RuntimeError("No Safetensors weights found in this repo.")
             total = sum((s.size or 0) for s in weights + aux)
             if limit_gb and total > limit_gb * 1e9:
                 raise RuntimeError(f"This model is {total / 1e9:.1f} GB, over your "
@@ -374,7 +402,7 @@ class Downloader:
                 raise RuntimeError(f"Not enough disk space: need about {total * 2.1 / 1e9:.1f} GB "
                                    f"(download + prepared layers), {free / 1e9:.1f} GB free.")
             patterns = [s.rfilename for s in weights + aux]
-            plan = snapshot_download(repo, allow_patterns=patterns, token=token, dry_run=True)
+            plan = snapshot_download(repo, revision=info.sha, allow_patterns=patterns, token=token, dry_run=True)
             need = sum((f.file_size or 0) for f in plan if f.will_download) or 1
 
             counts, last = {}, [0.0]
@@ -401,7 +429,7 @@ class Downloader:
                     return super().update(n)
 
             self.emit({"type": "dl", "repo": repo, "phase": "downloading", "done": 0, "total": need})
-            path = snapshot_download(repo, allow_patterns=patterns, token=token,
+            path = snapshot_download(repo, revision=info.sha, allow_patterns=patterns, token=token,
                                      tqdm_class=ProgressTqdm, max_workers=4)
             if not model_complete(path):
                 raise RuntimeError("Download finished but some weight files are missing.")
